@@ -78,7 +78,6 @@ all = [
 
 [project.scripts]
 adaattn-profile = "adaattn.utils.profiling:main"
-adaattn-benchmark = "scripts.profile:main"
 
 [project.urls]
 Repository = "https://github.com/YOUR_USERNAME/AdaAttn"

@@ -117,7 +117,7 @@ class AdaAttention(BaseAttention):
         self.default_precision = default_precision
         self.allow_fp8 = allow_fp8
         self.causal = causal
-        
+
         # GPU optimization settings
         self.enable_gpu_optimization = enable_gpu_optimization and GPU_OPTIMIZATIONS_AVAILABLE
 
@@ -147,7 +147,7 @@ class AdaAttention(BaseAttention):
         self.register_buffer("_call_count", torch.tensor(0))
         self.register_buffer("_low_rank_calls", torch.tensor(0))
         self.register_buffer("_precision_distribution", torch.zeros(4))
-        
+
         # GPU optimization components (if available)
         if GPU_OPTIMIZATIONS_AVAILABLE and self.enable_gpu_optimization:
             self.cuda_manager = CUDAManager()
@@ -186,7 +186,7 @@ class AdaAttention(BaseAttention):
         """Estimate available GPU memory budget."""
         if not self.enable_gpu_optimization or self.cuda_manager is None:
             return None
-        
+
         free_memory, total_memory = self.cuda_manager.get_memory_info()
         # Use 70% of free memory as budget, minimum 100MB
         budget = max(int(free_memory * 0.7), 100 * 1024**2)
@@ -196,7 +196,7 @@ class AdaAttention(BaseAttention):
         """Select optimal attention kernel based on input characteristics."""
         if not self.enable_gpu_optimization or self.cuda_manager is None:
             return "pytorch_fallback"
-        
+
         # Use kernel manager to select optimal implementation
         return kernel_manager.get_optimal_kernel(
             seq_len=seq_len,
@@ -210,19 +210,19 @@ class AdaAttention(BaseAttention):
         """Determine if FlashAttention should be used."""
         if not FLASH_ATTN_AVAILABLE or self.flash_config is None:
             return False
-        
+
         # Check tensor requirements
         if not query.is_cuda:
             return False
-        
+
         if query.dtype not in [torch.float16, torch.bfloat16]:
             return False
-        
+
         # Check sequence length (FlashAttention is most beneficial for longer sequences)
         seq_len = query.shape[-2]
         if seq_len < 128:
             return False
-        
+
         return True
 
     def _analyze_attention_pattern(
@@ -356,7 +356,7 @@ class AdaAttention(BaseAttention):
         # Project to low-rank space (keep in original dtype for linear layers)
         q_low = self.rank_proj_down(query)
         k_low = self.rank_proj_down(key)
-        
+
         # Convert to target precision for attention computation
         q_low = q_low.to(target_dtype)
         k_low = k_low.to(target_dtype)
@@ -424,20 +424,20 @@ class AdaAttention(BaseAttention):
                 q_flash = q.transpose(1, 2)
                 k_flash = k.transpose(1, 2)
                 v_flash = v.transpose(1, 2)
-                
+
                 # Update FlashAttention config
                 self.flash_config.dropout_p = self.attn_dropout.p if self.training else 0.0
                 self.flash_config.return_attn_probs = need_weights
-                
+
                 attn_output, attn_weights = flash_attention_forward(
-                    q_flash, k_flash, v_flash, 
+                    q_flash, k_flash, v_flash,
                     self.flash_config, attention_mask
                 )
-                
+
                 # Convert back to [batch, num_heads, seq_len, head_dim]
                 attn_output = attn_output.transpose(1, 2)
                 self._flash_calls += 1
-                
+
             except Exception as e:
                 # Fallback to adaptive attention
                 attn_output, attn_weights = self._adaptive_attention_forward(
@@ -462,13 +462,13 @@ class AdaAttention(BaseAttention):
     def _adaptive_attention_forward(
         self,
         q: Tensor,
-        k: Tensor, 
+        k: Tensor,
         v: Tensor,
         attention_mask: Optional[Tensor] = None,
         need_weights: bool = False,
     ) -> Tuple[Tensor, Optional[Tensor]]:
         """Adaptive attention forward with rank and precision selection."""
-        
+
         # Analyze attention pattern
         use_low_rank, precision, effective_rank = self._analyze_attention_pattern(q, k)
 
@@ -523,7 +523,7 @@ class AdaAttention(BaseAttention):
                 "FP8": precision_dist[3],
             },
         }
-        
+
         # Add GPU optimization statistics if available
         if GPU_OPTIMIZATIONS_AVAILABLE and hasattr(self, '_flash_calls'):
             flash_calls = self._flash_calls.item()
@@ -540,8 +540,17 @@ class AdaAttention(BaseAttention):
                 "gpu_optimizations_available": False,
                 "flash_attention_available": False,
             })
-        
+
         return stats
+
+    def reset_statistics(self) -> None:
+        """Reset cumulative attention statistics."""
+        with torch.no_grad():
+            self._call_count.zero_()
+            self._low_rank_calls.zero_()
+            self._precision_distribution.zero_()
+            if hasattr(self, "_flash_calls"):
+                self._flash_calls.zero_()
 
     def extra_repr(self) -> str:
         """Return extra representation."""

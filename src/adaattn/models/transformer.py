@@ -7,8 +7,7 @@ adaptive attention mechanisms.
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional, Tuple
 
 import torch
@@ -16,7 +15,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
-from adaattn.attention import AdaAttn, AdaAttnConfig
+from adaattn.attention import AdaAttention
+from adaattn.attention.base import AttentionConfig, PrecisionMode
 
 
 @dataclass
@@ -34,7 +34,7 @@ class AdaAttnTransformerConfig:
     dropout: float = 0.1
 
     # Attention configuration
-    attention_config: AdaAttnConfig = field(default_factory=AdaAttnConfig)
+    attention_config: AttentionConfig = field(default_factory=AttentionConfig)
 
     # Training settings
     tie_word_embeddings: bool = True
@@ -49,6 +49,13 @@ class AdaAttnTransformerConfig:
             f"num_heads ({self.num_heads})"
         )
 
+        self.attention_config = replace(
+            self.attention_config,
+            embed_dim=self.hidden_dim,
+            num_heads=self.num_heads,
+            dropout=self.dropout,
+        )
+
 
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization."""
@@ -59,7 +66,7 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: Tensor) -> Tensor:
-        rms = torch.sqrt(torch.mean(x ** 2, dim=-1, keepdim=True) + self.eps)
+        rms = torch.sqrt(torch.mean(x**2, dim=-1, keepdim=True) + self.eps)
         return x / rms * self.weight
 
 
@@ -95,10 +102,17 @@ class AdaAttnTransformerLayer(nn.Module):
         super().__init__()
         self.layer_idx = layer_idx
 
-        self.attention = AdaAttn(
-            hidden_dim=config.hidden_dim,
+        self.attention = AdaAttention(
+            embed_dim=config.hidden_dim,
             num_heads=config.num_heads,
-            head_dim=config.head_dim,
+            dropout=config.dropout,
+            enable_adaptive_rank=config.attention_config.enable_adaptive_rank,
+            rank_threshold=config.attention_config.rank_threshold,
+            default_precision=(
+                PrecisionMode.FP16
+                if config.attention_config.precision is PrecisionMode.AUTO
+                else config.attention_config.precision
+            ),
             config=config.attention_config,
         )
 
@@ -119,16 +133,19 @@ class AdaAttnTransformerLayer(nn.Module):
         past_key_value: Optional[Tuple[Tensor, Tensor]] = None,
         use_cache: bool = False,
     ) -> Tuple[Tensor, Optional[Tuple[Tensor, Tensor]]]:
+        del position_ids, past_key_value, use_cache
+
         # Self-attention with residual
         residual = hidden_states
         hidden_states = self.attn_norm(hidden_states)
 
-        attn_output, present_key_value = self.attention(
+        attn_output, _ = self.attention(
+            hidden_states,
+            hidden_states,
             hidden_states,
             attention_mask=attention_mask,
-            past_key_value=past_key_value,
-            use_cache=use_cache,
         )
+        present_key_value = None
 
         hidden_states = residual + attn_output
 
@@ -159,10 +176,12 @@ class AdaAttnTransformer(nn.Module):
         self.embed_positions = nn.Embedding(config.max_seq_len, config.hidden_dim)
 
         # Transformer layers
-        self.layers = nn.ModuleList([
-            AdaAttnTransformerLayer(config, layer_idx=i)
-            for i in range(config.num_layers)
-        ])
+        self.layers = nn.ModuleList(
+            [
+                AdaAttnTransformerLayer(config, layer_idx=i)
+                for i in range(config.num_layers)
+            ]
+        )
 
         # Output normalization
         self.norm = RMSNorm(config.hidden_dim)
@@ -269,21 +288,25 @@ class AdaAttnTransformer(nn.Module):
             # Apply top-k filtering
             if top_k is not None:
                 indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
-                logits[indices_to_remove] = float('-inf')
+                logits[indices_to_remove] = float("-inf")
 
             # Apply top-p (nucleus) filtering
             if top_p is not None:
                 sorted_logits, sorted_indices = torch.sort(logits, descending=True)
-                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                cumulative_probs = torch.cumsum(
+                    F.softmax(sorted_logits, dim=-1), dim=-1
+                )
 
                 sorted_indices_to_remove = cumulative_probs > top_p
-                sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
+                sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[
+                    ..., :-1
+                ].clone()
                 sorted_indices_to_remove[..., 0] = False
 
                 indices_to_remove = sorted_indices_to_remove.scatter(
                     1, sorted_indices, sorted_indices_to_remove
                 )
-                logits[indices_to_remove] = float('-inf')
+                logits[indices_to_remove] = float("-inf")
 
             # Sample
             probs = F.softmax(logits, dim=-1)

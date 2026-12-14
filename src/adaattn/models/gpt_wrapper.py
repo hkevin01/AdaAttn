@@ -8,21 +8,22 @@ in pre-trained GPT models with AdaAttn.
 from __future__ import annotations
 
 import logging
-from typing import Optional, Type
+from dataclasses import replace
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
-from torch import Tensor
 
-from adaattn.attention import AdaAttn, AdaAttnConfig
+from adaattn.attention import AdaAttention
+from adaattn.attention.base import AttentionConfig, PrecisionMode
 
 logger = logging.getLogger(__name__)
 
 
 def replace_attention_with_adaattn(
     model: nn.Module,
-    config: Optional[AdaAttnConfig] = None,
-    target_modules: Optional[list] = None,
+    config: Optional[AttentionConfig] = None,
+    target_modules: Optional[list[str]] = None,
 ) -> nn.Module:
     """
     Replace attention modules in a model with AdaAttn.
@@ -39,7 +40,7 @@ def replace_attention_with_adaattn(
         Modified model with AdaAttn layers
     """
     if config is None:
-        config = AdaAttnConfig()
+        config = AttentionConfig()
 
     if target_modules is None:
         target_modules = ["attn", "attention", "self_attn", "self_attention"]
@@ -67,16 +68,27 @@ def replace_attention_with_adaattn(
                     break
 
             if hidden_dim is None or num_heads is None:
-                logger.warning(
-                    f"Could not infer dimensions for {name}, skipping"
-                )
+                logger.warning(f"Could not infer dimensions for {name}, skipping")
                 continue
 
             # Create AdaAttn replacement
-            ada_attn = AdaAttn(
-                hidden_dim=hidden_dim,
+            layer_config = replace(
+                config,
+                embed_dim=hidden_dim,
                 num_heads=num_heads,
-                config=config,
+            )
+            default_precision = layer_config.precision
+            if default_precision is PrecisionMode.AUTO:
+                default_precision = PrecisionMode.FP16
+
+            ada_attn = AdaAttention(
+                embed_dim=hidden_dim,
+                num_heads=num_heads,
+                dropout=layer_config.dropout,
+                enable_adaptive_rank=layer_config.enable_adaptive_rank,
+                rank_threshold=layer_config.rank_threshold,
+                default_precision=default_precision,
+                config=layer_config,
             )
 
             # Copy weights if possible
@@ -104,39 +116,46 @@ def _get_parent_module(model: nn.Module, name: str) -> nn.Module:
 
 def _copy_attention_weights(
     source: nn.Module,
-    target: AdaAttn,
-) -> AdaAttn:
-    """Copy attention weights from source to target AdaAttn module."""
-    try:
-        # Try to find QKV projections
-        if hasattr(source, "q_proj"):
-            target.q_proj.weight.data.copy_(source.q_proj.weight.data)
-            target.k_proj.weight.data.copy_(source.k_proj.weight.data)
-            target.v_proj.weight.data.copy_(source.v_proj.weight.data)
-        elif hasattr(source, "query"):
-            target.q_proj.weight.data.copy_(source.query.weight.data)
-            target.k_proj.weight.data.copy_(source.key.weight.data)
-            target.v_proj.weight.data.copy_(source.value.weight.data)
-        elif hasattr(source, "c_attn"):
-            # GPT-2 style combined QKV
-            qkv_weight = source.c_attn.weight.data
-            hidden_dim = qkv_weight.shape[0] // 3
-            target.q_proj.weight.data.copy_(qkv_weight[:hidden_dim])
-            target.k_proj.weight.data.copy_(qkv_weight[hidden_dim:2*hidden_dim])
-            target.v_proj.weight.data.copy_(qkv_weight[2*hidden_dim:])
+    target: AdaAttention,
+) -> AdaAttention:
+    """Copy compatible attention weights from source to target."""
 
-        # Try to find output projection
+    def copy_linear(source_layer: nn.Module, target_layer: nn.Module) -> None:
+        with torch.no_grad():
+            target_layer.weight.copy_(source_layer.weight)
+            if source_layer.bias is not None and target_layer.bias is not None:
+                target_layer.bias.copy_(source_layer.bias)
+
+    try:
+        if all(hasattr(source, name) for name in ("q_proj", "k_proj", "v_proj")):
+            copy_linear(source.q_proj, target.q_proj)
+            copy_linear(source.k_proj, target.k_proj)
+            copy_linear(source.v_proj, target.v_proj)
+        elif all(hasattr(source, name) for name in ("query", "key", "value")):
+            copy_linear(source.query, target.q_proj)
+            copy_linear(source.key, target.k_proj)
+            copy_linear(source.value, target.v_proj)
+        elif hasattr(source, "c_attn"):
+            qkv_weight = source.c_attn.weight
+            hidden_dim = target.embed_dim
+            if qkv_weight.shape == (hidden_dim, 3 * hidden_dim):
+                qkv_weight = qkv_weight.transpose(0, 1)
+            q_weight, k_weight, v_weight = qkv_weight.chunk(3, dim=0)
+            with torch.no_grad():
+                target.q_proj.weight.copy_(q_weight)
+                target.k_proj.weight.copy_(k_weight)
+                target.v_proj.weight.copy_(v_weight)
+
         if hasattr(source, "out_proj"):
-            target.o_proj.weight.data.copy_(source.out_proj.weight.data)
+            copy_linear(source.out_proj, target.out_proj)
         elif hasattr(source, "o_proj"):
-            target.o_proj.weight.data.copy_(source.o_proj.weight.data)
+            copy_linear(source.o_proj, target.out_proj)
         elif hasattr(source, "c_proj"):
-            target.o_proj.weight.data.copy_(source.c_proj.weight.data)
+            copy_linear(source.c_proj, target.out_proj)
 
         logger.debug("Successfully copied attention weights")
-
-    except Exception as e:
-        logger.warning(f"Could not copy weights: {e}")
+    except (AttributeError, RuntimeError) as exc:
+        logger.warning("Could not copy weights: %s", exc)
 
     return target
 
@@ -152,11 +171,11 @@ class GPTWithAdaAttn(nn.Module):
     def __init__(
         self,
         base_model: nn.Module,
-        config: Optional[AdaAttnConfig] = None,
-    ):
+        config: Optional[AttentionConfig] = None,
+    ) -> None:
         super().__init__()
 
-        self.config = config or AdaAttnConfig()
+        self.config = config or AttentionConfig()
         self.model = replace_attention_with_adaattn(
             base_model,
             config=self.config,
@@ -165,39 +184,33 @@ class GPTWithAdaAttn(nn.Module):
         # Track attention statistics
         self.attention_stats = {}
 
-    def forward(self, *args, **kwargs):
+    def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Forward pass through the wrapped model."""
         return self.model(*args, **kwargs)
 
     def get_attention_stats(self) -> dict:
-        """
-        Collect attention statistics from all AdaAttn layers.
-
-        Returns:
-            Dictionary with per-layer statistics
-        """
+        """Collect statistics for layers that have processed attention calls."""
         stats = {}
-
         for name, module in self.model.named_modules():
-            if isinstance(module, AdaAttn):
-                layer_stats = module.get_stats()
-                if layer_stats:
+            if isinstance(module, AdaAttention):
+                layer_stats = module.get_statistics()
+                if layer_stats["call_count"] > 0:
                     stats[name] = layer_stats
-
         return stats
 
-    def reset_attention_stats(self):
+    def reset_attention_stats(self) -> None:
         """Reset attention statistics for all layers."""
         for module in self.model.modules():
-            if isinstance(module, AdaAttn):
-                module.reset_stats()
+            if isinstance(module, AdaAttention):
+                module.reset_statistics()
 
-    def set_adaptive_mode(self, enable: bool = True):
+    def set_adaptive_mode(self, enable: bool = True) -> None:
         """Enable or disable adaptive behavior in all AdaAttn layers."""
         for module in self.model.modules():
-            if isinstance(module, AdaAttn):
+            if isinstance(module, AdaAttention):
+                module.enable_adaptive_rank = enable
+                module.enable_adaptive_precision = enable
                 module.config.enable_adaptive_rank = enable
-                module.config.enable_adaptive_precision = enable
 
     def get_memory_savings(self) -> dict:
         """
@@ -209,10 +222,10 @@ class GPTWithAdaAttn(nn.Module):
         total_theoretical = 0
         total_actual = 0
 
-        for name, module in self.model.named_modules():
-            if isinstance(module, AdaAttn):
-                stats = module.get_stats()
-                if stats:
+        for _name, module in self.model.named_modules():
+            if isinstance(module, AdaAttention):
+                stats = module.get_statistics()
+                if stats["call_count"] > 0:
                     # Theoretical: seq_len^2 * num_heads * batch
                     # Actual: depends on rank used
                     total_theoretical += stats.get("theoretical_memory", 0)
@@ -230,9 +243,9 @@ class GPTWithAdaAttn(nn.Module):
     def from_pretrained(
         cls,
         model_name_or_path: str,
-        config: Optional[AdaAttnConfig] = None,
-        **kwargs,
-    ) -> "GPTWithAdaAttn":
+        config: Optional[AttentionConfig] = None,
+        **kwargs: Any,
+    ) -> GPTWithAdaAttn:
         """
         Load a pre-trained model and wrap it with AdaAttn.
 
@@ -254,8 +267,8 @@ class GPTWithAdaAttn(nn.Module):
 
             return cls(base_model, config=config)
 
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
                 "transformers library is required for from_pretrained. "
                 "Install it with: pip install transformers"
-            )
+            ) from exc

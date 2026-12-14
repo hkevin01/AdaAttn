@@ -23,15 +23,20 @@ AdaAttn is a GPU-aware PyTorch attention research project that adapts numerical 
 
 ## Current task state
 
-- RTT source-of-truth documentation initialized.
-- No product code changes requested yet.
+- Three high-value improvements completed and verified:
+  - repaired model integration APIs and configuration propagation;
+  - removed the invalid benchmark console entry point while retaining profiling;
+  - aligned MIT package, README, and license metadata.
 
 ## Discovered issues
 
-- `README.md` badge describes BSD-3-Clause while `pyproject.toml` declares MIT; resolve before publishing.
-- `pyproject.toml` references `scripts.profile:main`, but no `scripts/profile.py` is present in the provided workspace.
+- The full unit suite has one unrelated GPU-device comparison failure in `tests/unit/test_utils.py::TestCausalMask::test_device_placement` (`cuda:0` versus unspecific `cuda`). The targeted changes have 141 other unit passes and 14 focused/integration passes.
 - Public performance and quality claims should be validated against reproducible benchmark results before being treated as guarantees.
 
 ## Completed work
 
 - Added concise RTT guidance for architecture, standards, workflow, agents, documentation, testing, and memory.
+- Added model integration regressions in `tests/unit/test_gpt_wrapper.py`.
+- Added compatibility aliases for `AdaAttn` and `AdaAttnConfig`.
+- Added a public `AdaAttention.reset_statistics()` method.
+- Added the repository MIT `LICENSE` file.
